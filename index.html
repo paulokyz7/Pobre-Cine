@@ -331,6 +331,25 @@ code.sql{display:block;background:#101014;border:1px solid var(--border);border-
 .player{position:relative;aspect-ratio:16/9;background:#000;border-radius:18px;overflow:hidden;border:1px solid var(--border);box-shadow:var(--glow)}
 .player iframe,.player video{position:absolute;inset:0;width:100%;height:100%;border:0}
 
+.poster-tag{position:absolute;top:.45rem;left:.45rem;z-index:2;font-size:.66rem;font-weight:900;letter-spacing:.05em;text-transform:uppercase;
+  background:var(--grad);color:#fff;padding:.28rem .55rem;border-radius:999px;box-shadow:0 6px 18px rgba(0,0,0,.45)}
+.tmdb-box{background:rgba(154,76,246,.08);border:1px solid rgba(154,76,246,.4);border-radius:14px;padding:1rem;margin-bottom:1.2rem}
+.tmdb-box h3{font-size:1rem;font-weight:800;margin-bottom:.35rem}
+.tmdb-box p{color:var(--muted);font-size:.9rem;line-height:1.55;margin-bottom:.85rem}
+.tmdb-search{display:flex;gap:.6rem;flex-wrap:wrap}
+.tmdb-search .input{flex:1;min-width:200px}
+.tmdb-results{display:grid;gap:.6rem;margin-top:.9rem}
+.tmdb-result{display:flex;gap:.85rem;align-items:center;width:100%;text-align:left;background:#17171c;border:1px solid var(--border);
+  border-radius:12px;padding:.55rem .7rem;transition:border-color .2s,background .2s}
+.tmdb-result:hover{border-color:var(--primary);background:rgba(154,76,246,.12)}
+.tmdb-result img,.tmdb-result .noimg{width:42px;aspect-ratio:2/3;object-fit:cover;border-radius:7px;background:var(--card2);flex-shrink:0}
+.tmdb-result .noimg{display:grid;place-items:center;color:var(--accent2)}
+.tmdb-result .noimg svg{width:20px;height:20px}
+.tmdb-result b{display:block;line-height:1.3;overflow-wrap:anywhere}
+.tmdb-result span{color:var(--muted);font-size:.84rem}
+.tmdb-result .use{margin-left:auto;flex-shrink:0;font-weight:800;color:var(--accent2);font-size:.88rem}
+.load-note{color:var(--muted);font-weight:600;padding:1rem 0}
+
 /* ---------- bottom tabs / footer / toast ---------- */
 .bottom-tabs{display:none}
 @media(max-width:899px){
@@ -426,6 +445,10 @@ footer nav a:hover{color:#fff}
 /* ================= Supabase (projeto do Paulo) ================= */
 var SB_URL = "https://ikykdwmajrabbotxwwpv.supabase.co";
 var SB_KEY = "sb_publishable_IU2Ohm4xb0IlvQZyJFhjyA_2FekSGt0";
+/* TMDB: chave pública de leitura do Paulo — capas, sinopses e catálogo automáticos */
+var TMDB_KEY = "a3cd7f58f25ffbaa6695abae12935ba8";
+var TMDB_API = "https://api.themoviedb.org/3";
+var TMDB_IMG = "https://image.tmdb.org/t/p/";
 
 /* ================= estado ================= */
 var state = {
@@ -433,7 +456,10 @@ var state = {
   user: null, profile: null, favorites: {},
   session: null, heroIdx: 0, heroTimer: null,
   status: { auth: null, db: null },
-  editingId: null, recommendId: null, playerHtml: "", showAvatars: false, installPrompt: null
+  editingId: null, recommendId: null, playerHtml: "", showAvatars: false, installPrompt: null,
+  tmdbLoaded: false, tmdbError: false,
+  tmdb: { trendingMovie: [], nowPlaying: [], popular: [], trendingTv: [] },
+  tipoCache: {}, catCache: {}, searchCache: {}, tmdbDetails: {}, adminTmdbResults: []
 };
 var settings = loadJSON("pobrecine-settings", { siteName: "PobreCine", supportUrl: "", groupUrl: "", apkUrl: "" });
 var historyList = loadJSON("pobrecine-history", []);
@@ -646,6 +672,143 @@ function fetchMovies(){
     return [];
   });
 }
+/* ================= TMDB (catálogo automático) ================= */
+var TMDB_GENRES = {
+  28:"Ação",12:"Aventura",16:"Animação",35:"Comédia",80:"Crime",99:"Documentário",18:"Drama",
+  10751:"Família",14:"Fantasia",36:"História",27:"Terror",10402:"Música",9648:"Mistério",
+  10749:"Romance",878:"Ficção científica",10770:"Cinema TV",53:"Thriller",10752:"Guerra",37:"Faroeste",
+  10759:"Ação e Aventura",10762:"Kids",10763:"Notícias",10764:"Reality",
+  10765:"Ficção científica e Fantasia",10766:"Novela",10767:"Talk",10768:"Guerra e Política"
+};
+function tmdbFetch(path, params){
+  var qs = ["api_key=" + TMDB_KEY, "language=" + ((params && params.language) || "pt-BR"), "include_adult=false"];
+  if(params && params.language){ params = Object.assign({}, params); delete params.language; }
+  if(params) Object.keys(params).forEach(function(k){
+    if(params[k] != null && params[k] !== "") qs.push(encodeURIComponent(k) + "=" + encodeURIComponent(params[k]));
+  });
+  var ctrl = ("AbortController" in window) ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function(){ ctrl.abort(); }, 20000) : null;
+  return fetch(TMDB_API + path + "?" + qs.join("&"), {
+    mode: "cors", credentials: "omit", signal: ctrl ? ctrl.signal : undefined
+  }).then(function(res){
+    if(timer) clearTimeout(timer);
+    if(!res.ok) throw new Error("TMDB " + res.status);
+    return res.json();
+  }, function(e){ if(timer) clearTimeout(timer); throw e; });
+}
+function tmdbNormalize(item, mediaType){
+  if(!item || !item.id) return null;
+  var type = mediaType || item.media_type || (item.first_air_date ? "tv" : "movie");
+  if(type !== "movie" && type !== "tv") return null;
+  var title = item.title || item.name || "";
+  if(!title) return null;
+  var date = item.release_date || item.first_air_date || "";
+  var genreNames = [];
+  if(Array.isArray(item.genres)) genreNames = item.genres.map(function(g){ return g.name; }).filter(Boolean);
+  else if(Array.isArray(item.genre_ids)) genreNames = item.genre_ids.map(function(id){ return TMDB_GENRES[id]; }).filter(Boolean);
+  var isAnime = (item.genre_ids || []).indexOf(16) > -1 && item.original_language === "ja" ||
+    (Array.isArray(item.genres) && item.genres.some(function(g){ return g.id === 16; }) && item.original_language === "ja");
+  var duration = "";
+  if(item.runtime) duration = Math.floor(item.runtime / 60) + "h " + ("0" + (item.runtime % 60)).slice(-2) + "min";
+  else if(item.number_of_seasons) duration = item.number_of_seasons + (item.number_of_seasons === 1 ? " temporada" : " temporadas");
+  return {
+    id: "tmdb-" + type + "-" + item.id, source: "tmdb", tmdb_id: item.id, media_type: type,
+    _type: isAnime ? "anime" : (type === "tv" ? "serie" : "filme"),
+    original_language: item.original_language || "",
+    genre_ids: item.genre_ids || (item.genres || []).map(function(g){ return g.id; }),
+    title: title, synopsis: item.overview || "",
+    poster_url: item.poster_path ? TMDB_IMG + "w500" + item.poster_path : "",
+    backdrop_url: item.backdrop_path ? TMDB_IMG + "w1280" + item.backdrop_path : "",
+    year: date ? parseInt(date.slice(0, 4), 10) : null,
+    rating: item.vote_average ? Math.round(item.vote_average * 10) / 10 : null,
+    genre: genreNames.join(", "), duration: duration,
+    watch_url: "", trailer_url: item._trailer || "",
+    popularity: item.popularity || 0
+  };
+}
+function tmdbList(data, mediaType){
+  return ((data && data.results) || []).map(function(it){ return tmdbNormalize(it, mediaType); })
+    .filter(function(m){ return m && m.poster_url; });
+}
+function fetchTmdbHome(){
+  var jobs = [
+    ["/trending/movie/week", null, "trendingMovie", "movie"],
+    ["/movie/now_playing", { region: "BR" }, "nowPlaying", "movie"],
+    ["/movie/popular", { region: "BR" }, "popular", "movie"],
+    ["/trending/tv/week", null, "trendingTv", "tv"]
+  ];
+  var ok = 0;
+  return Promise.all(jobs.map(function(j){
+    return tmdbFetch(j[0], j[1]).then(function(data){
+      state.tmdb[j[2]] = tmdbList(data, j[3]); ok++;
+    }).catch(function(){ state.tmdb[j[2]] = []; });
+  })).then(function(){
+    state.tmdbLoaded = true; state.tmdbError = ok === 0;
+    return state.tmdb;
+  });
+}
+function normTitle(t){
+  return String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+function supabaseMatch(m){
+  if(!m) return null;
+  var nt = normTitle(m.title);
+  for(var i = 0; i < state.movies.length; i++){
+    var s = state.movies[i];
+    if(normTitle(s.title) === nt && (!m.year || !s.year || String(s.year) === String(m.year))) return s;
+  }
+  return null;
+}
+/* Títulos do admin têm prioridade: o TMDB não duplica o que já está no Supabase */
+function tmdbFresh(items){
+  return (items || []).filter(function(m){ return !supabaseMatch(m); });
+}
+function findKnownItem(id){
+  var m = movieById(id);
+  if(m) return m;
+  var pools = [state.tmdb.trendingMovie, state.tmdb.nowPlaying, state.tmdb.popular, state.tmdb.trendingTv];
+  Object.keys(state.tipoCache).forEach(function(k){ pools.push(state.tipoCache[k].items || []); });
+  Object.keys(state.catCache).forEach(function(k){ pools.push(state.catCache[k].items || []); });
+  Object.keys(state.searchCache).forEach(function(k){ pools.push(state.searchCache[k].items || []); });
+  for(var i = 0; i < pools.length; i++)
+    for(var j = 0; j < pools[i].length; j++) if(pools[i][j].id === id) return pools[i][j];
+  var d = state.tmdbDetails[id];
+  return d && d.item ? d.item : null;
+}
+function tmdbTrailerFrom(videos){
+  var list = ((videos && videos.results) || []).filter(function(v){ return v.site === "YouTube" && v.key; });
+  var pick = list.filter(function(v){ return v.type === "Trailer"; })[0] || list[0];
+  return pick ? "https://www.youtube.com/watch?v=" + pick.key : "";
+}
+function fetchTmdbDetail(id){
+  var cur = state.tmdbDetails[id];
+  if(cur && (cur.loading || cur.item || cur.error)) return Promise.resolve(cur);
+  var m = String(id).match(/^tmdb-(movie|tv)-(\d+)$/);
+  if(!m) return Promise.resolve(null);
+  state.tmdbDetails[id] = { loading: true };
+  var media = m[1], tid = m[2];
+  return tmdbFetch("/" + media + "/" + tid, { append_to_response: "videos,similar" }).then(function(data){
+    data._trailer = tmdbTrailerFrom(data.videos);
+    var finish = function(){
+      var item = tmdbNormalize(data, media);
+      var similar = tmdbList(data.similar, media).slice(0, 12);
+      state.tmdbDetails[id] = { item: item, similar: similar };
+      return state.tmdbDetails[id];
+    };
+    if(data._trailer) return finish();
+    /* sem trailer em pt-BR: tenta o catálogo em inglês */
+    return tmdbFetch("/" + media + "/" + tid + "/videos", { language: "en-US" })
+      .then(function(v){ data._trailer = tmdbTrailerFrom(v); return finish(); })
+      .catch(finish);
+  }).catch(function(){
+    state.tmdbDetails[id] = { error: true };
+    return state.tmdbDetails[id];
+  }).then(function(res){
+    var r = currentRoute();
+    if(r.parts[0] === "titulo" && r.parts[1] === id) route();
+    return res;
+  });
+}
 function fetchProfile(){
   if(!state.user) { state.profile = null; return Promise.resolve(null); }
   return sbFetch("/rest/v1/profiles?id=eq." + encodeURIComponent(state.user.id) + "&select=*")
@@ -698,6 +861,7 @@ function signOut(){
 /* ================= utilidades de catálogo ================= */
 function movieById(id){ for(var i=0;i<state.movies.length;i++) if(state.movies[i].id === id) return state.movies[i]; return null; }
 function typeOf(m){
+  if(m && m._type) return m._type;
   var g = String((m && m.genre) || "").toLowerCase();
   if(/anime/.test(g)) return "anime";
   if(/s[ée]rie|series|temporada/.test(g)) return "serie";
@@ -757,8 +921,10 @@ function logoHtml(cls){
 /* ================= componentes ================= */
 function posterCard(m){
   var fav = !!state.favorites[m.id];
+  var isTmdb = m.source === "tmdb";
   return '<div class="poster-card">' +
     '<div class="poster">' +
+      (m.watch_url ? '<span class="poster-tag">Assistir</span>' : "") +
       '<a href="#/titulo/' + esc(m.id) + '" aria-label="' + esc(m.title) + '">' +
         (m.poster_url
           ? '<img src="' + esc(m.poster_url) + '" alt="Pôster de ' + esc(m.title) + '" loading="lazy" onerror="this.outerHTML=posterFallback(this.dataset.t)" data-t="' + esc(m.title) + '">'
@@ -766,8 +932,8 @@ function posterCard(m){
         '<span class="poster-meta">' + (ratingTxt(m) ? I.star + ratingTxt(m) : "") +
           (m.year ? "<span>" + esc(m.year) + "</span>" : "") + "</span>" +
       "</a>" +
-      '<button class="fav-btn' + (fav ? " on" : "") + '" data-action="fav" data-id="' + esc(m.id) + '" aria-label="' +
-        (fav ? "Remover de Minha lista" : "Adicionar a Minha lista") + '" aria-pressed="' + fav + '">' + I.heart + "</button>" +
+      (isTmdb ? "" : '<button class="fav-btn' + (fav ? " on" : "") + '" data-action="fav" data-id="' + esc(m.id) + '" aria-label="' +
+        (fav ? "Remover de Minha lista" : "Adicionar a Minha lista") + '" aria-pressed="' + fav + '">' + I.heart + "</button>") +
     "</div>" +
     '<a href="#/titulo/' + esc(m.id) + '"><p class="poster-title">' + esc(m.title) + "</p></a>" +
   "</div>";
@@ -789,15 +955,16 @@ function emptyCatalog(extraBtns){
   else if(!state.user) btns += '<a class="btn btn-brand" href="#/entrar?modo=criar">' + I.login + "Criar minha conta</a>";
   btns += '<a class="btn btn-ghost" href="#/categorias">' + I.grid + "Ver categorias</a>";
   return '<div class="empty"><div class="ic">' + I.film + "</div>" +
-    "<h2>O catálogo está sendo preparado</h2>" +
-    "<p>Os filmes e séries do " + esc(settings.siteName || "PobreCine") + " vão aparecer aqui assim que o admin adicionar os primeiros títulos no painel. Crie sua conta para montar sua lista e favoritar o que quiser assistir.</p>" +
+    "<h2>Não consegui carregar o catálogo agora</h2>" +
+    "<p>Pode ser a conexão. Confira sua internet e recarregue a página — os filmes e séries com capa e sinopse voltam sozinhos.</p>" +
     '<div class="hero-btns">' + btns + "</div></div>";
 }
 function footerHtml(){
   var support = supportHref()
     ? '<a href="' + esc(supportHref()) + '" target="_blank" rel="noopener">Suporte</a>' : '<a href="#/suporte">Suporte</a>';
   return "<footer><div class=\"wrap cols\"><div>" + logoHtml("") +
-    "<p>Filmes e séries em um só lugar: destaques, categorias, busca e sua lista de favoritos, com sua conta e sua lista salvas.</p></div>" +
+    "<p>Filmes e séries em um só lugar: destaques, categorias, busca e sua lista de favoritos, com sua conta e sua lista salvas.</p>" +
+    '<p style="font-size:.8rem">Capas, sinopses e notas: TMDB. Este produto usa a API do TMDB, mas não é endossado nem certificado pelo TMDB.</p></div>' +
     '<nav aria-label="Rodapé"><a href="#/">Início</a><a href="#/categorias">Categorias</a><a href="#/canais">Canais</a>' +
     '<a href="#/minha-lista">Minha lista</a><a href="#/historico">Histórico</a><a href="#/perfil">Meu perfil</a>' + support + "</nav></div></footer>";
 }
@@ -823,24 +990,27 @@ function adminSqlBox(){
 /* ================= views ================= */
 function heroItems(){
   var feat = state.movies.filter(function(m){ return m.is_featured; });
-  return (feat.length ? feat : state.movies).slice(0, 6);
+  var trending = tmdbFresh(state.tmdb.trendingMovie);
+  return feat.concat(trending).slice(0, 6);
 }
 function viewHome(){
   var items = heroItems();
+  var loading = !state.tmdbLoaded && !state.moviesLoaded;
   var hero;
   if(items.length){
     if(state.heroIdx >= items.length) state.heroIdx = 0;
     var m = items[state.heroIdx];
+    var bg = m.backdrop_url || m.poster_url;
     hero = '<section class="hero">' +
-      '<div class="hero-bg">' + (m.poster_url
-        ? '<img src="' + esc(m.poster_url) + '" alt="">'
+      '<div class="hero-bg">' + (bg
+        ? '<img src="' + esc(bg) + '" alt="">'
         : '<div class="hero-art"></div><div class="hero-play">' + I.play + "</div>") + "</div>" +
       '<div class="hero-scrim"></div><div class="hero-fade"></div>' +
       (items.length > 1
         ? '<button class="hero-arrow prev" data-action="hero-prev" aria-label="Destaque anterior">' + I.chevL + "</button>" +
           '<button class="hero-arrow next" data-action="hero-next" aria-label="Próximo destaque">' + I.chevR + "</button>" : "") +
       '<div class="hero-content">' +
-        '<span class="kicker">' + esc(typeLabel(m)) + ' em destaque</span>' +
+        '<span class="kicker">' + esc(typeLabel(m)) + (m.is_featured ? ' em destaque' : ' em alta') + '</span>' +
         "<h1>" + esc(m.title) + "</h1>" +
         '<div class="meta-line">' + metaBits(m) + "</div>" +
         (m.synopsis ? '<p class="syn">' + esc(m.synopsis) + "</p>" : "") +
@@ -858,75 +1028,112 @@ function viewHome(){
       '<div class="hero-scrim"></div><div class="hero-fade"></div>' +
       '<div class="hero-content">' +
         '<span class="kicker">' + esc(settings.siteName || "PobreCine") + " · Streaming</span>" +
-        "<h1>O catálogo está sendo preparado</h1>" +
-        '<p class="syn">Os primeiros filmes e séries vão aparecer aqui assim que o admin adicionar os títulos no painel. Crie sua conta para montar sua lista e favoritar o que quiser assistir.</p>' +
+        "<h1>" + (loading ? "Carregando o catálogo…" : "Filmes e séries para assistir") + "</h1>" +
+        '<p class="syn">' + (loading
+          ? "Buscando os filmes em alta, lançamentos e séries com capa e sinopse."
+          : "Não consegui carregar o catálogo agora. Confira sua internet e recarregue a página.") + "</p>" +
         '<div class="hero-btns">' +
+          '<a class="btn btn-brand" href="#/categorias">' + I.play + "Explorar o catálogo</a>" +
           (state.user
-            ? '<a class="btn btn-brand" href="#/categorias">' + I.play + "Explorar o catálogo</a>" +
-              '<a class="btn btn-ghost" href="#/perfil">' + I.user + "Meu perfil</a>"
-            : '<a class="btn btn-brand" href="#/entrar?modo=criar">' + I.play + "Criar conta grátis</a>" +
-              '<a class="btn btn-ghost" href="#/entrar">' + I.login + "Já tenho conta</a>") +
+            ? '<a class="btn btn-ghost" href="#/perfil">' + I.user + "Meu perfil</a>"
+            : '<a class="btn btn-ghost" href="#/entrar?modo=criar">' + I.login + "Criar conta grátis</a>") +
         "</div>" + connNoteHtml() + "</div></section>";
   }
 
   var body = "";
-  if(!state.moviesLoaded){
-    body = '<div class="rows"><section><div class="row-head"><h2>Lançamentos</h2></div><div class="row-scroll">' +
+  if(loading){
+    body = '<div class="rows"><section><div class="row-head"><h2>Em alta esta semana</h2></div><div class="row-scroll">' +
       [1,2,3,4,5,6].map(function(){ return '<div class="skel" style="width:150px;aspect-ratio:2/3;flex-shrink:0"></div>'; }).join("") +
       "</div></section></div>";
-  } else if(!state.movies.length){
-    body = '<div class="rows">' +
-      '<section><div class="row-head"><h2>Categorias</h2><a href="#/categorias">Ver tudo</a></div><div class="chips">' +
-      DEFAULT_GENRES.slice(0, 10).map(function(g){
-        return '<a class="chip" href="#/categoria/' + encodeURIComponent(g) + '">' + esc(g) + "</a>";
-      }).join("") + "</div></section></div>";
   } else {
     var rows = "";
-    var top = state.movies.slice().sort(function(a,b){
-      return (parseFloat(b.rating) || 0) - (parseFloat(a.rating) || 0) ||
-        String(b.created_at || "").localeCompare(String(a.created_at || ""));
-    }).slice(0, 18);
-    rows += rowHtml("Em alta esta semana", top, "#/filmes", "Ver mais");
-    var lanc = state.movies.slice().sort(function(a,b){
-      return (b.year || 0) - (a.year || 0) || String(b.created_at || "").localeCompare(String(a.created_at || ""));
-    }).slice(0, 18);
-    rows += rowHtml("Lançamentos", lanc, "#/categorias");
+    if(state.movies.length){
+      var destaques = state.movies.filter(function(m){ return m.is_featured; });
+      rows += rowHtml("Em destaque no " + (settings.siteName || "PobreCine"),
+        (destaques.length ? destaques : state.movies).slice(0, 18), "#/filmes", "Ver mais");
+    }
+    rows += rowHtml("Em alta esta semana", tmdbFresh(state.tmdb.trendingMovie).slice(0, 18), "#/filmes", "Ver mais");
+    rows += rowHtml("Lançamentos", tmdbFresh(state.tmdb.nowPlaying).slice(0, 18), "#/filmes");
+    rows += rowHtml("Filmes populares", tmdbFresh(state.tmdb.popular).slice(0, 18), "#/filmes");
+    rows += rowHtml("Séries em alta", tmdbFresh(state.tmdb.trendingTv).slice(0, 18), "#/series", "Ver mais");
     var favs = state.movies.filter(function(m){ return state.favorites[m.id]; });
     rows += rowHtml("Minha lista", favs, "#/minha-lista");
-    var hist = historyList.map(function(h){ return movieById(h.id); }).filter(Boolean);
+    var hist = historyList.map(function(h){ return findKnownItem(h.id); }).filter(Boolean);
     rows += rowHtml("Continuar assistindo", hist, "#/historico");
-    allGenres().slice(0, 6).forEach(function(g){
-      var itemsG = state.movies.filter(function(m){ return genresOf(m).indexOf(g.name) > -1; }).slice(0, 18);
-      rows += rowHtml(g.name, itemsG, "#/categoria/" + encodeURIComponent(g.name));
-    });
+    if(!rows){
+      rows = (state.tmdbError
+        ? '<div class="msg info" style="margin-bottom:1.2rem">Não consegui falar com o TMDB agora para mostrar as capas e sinopses. Confira sua internet e recarregue a página.</div>'
+        : "") + emptyCatalog();
+    } else if(state.tmdbError && state.movies.length){
+      rows = '<div class="msg info" style="margin-bottom:.4rem">O catálogo automático (TMDB) não respondeu agora — mostrando os títulos cadastrados pelo admin.</div>' + rows;
+    }
     body = '<div class="rows">' + rows + "</div>";
   }
   return hero + '<div class="wrap">' + body + "</div>" + footerHtml();
 }
 
 function viewCategorias(){
-  var gs = allGenres();
-  var cards = (gs.length ? gs : DEFAULT_GENRES.map(function(g){ return { name: g, count: 0 }; }))
-    .map(function(g){
-      return '<a class="genre-card" href="#/categoria/' + encodeURIComponent(g.name) + '">' + I.film +
-        "<b>" + esc(g.name) + "</b><span>" + (g.count ? g.count + (g.count === 1 ? " título" : " títulos") : "Em breve") + "</span></a>";
-    }).join("");
+  var counts = {};
+  allGenres().forEach(function(g){ counts[g.name] = g.count; });
+  var names = DEFAULT_GENRES.slice();
+  Object.keys(counts).forEach(function(n){ if(names.indexOf(n) === -1) names.push(n); });
+  var cards = names.map(function(name){
+    return '<a class="genre-card" href="#/categoria/' + encodeURIComponent(name) + '">' + I.film +
+      "<b>" + esc(name) + "</b><span>" + (counts[name] ? counts[name] + (counts[name] === 1 ? " título" : " títulos") + " do admin · ver tudo" : "Filmes e séries") + "</span></a>";
+  }).join("");
   return '<div class="wrap page"><h1 class="pg">Categorias</h1>' +
-    '<p class="sub">Escolha um gênero para ver os filmes e séries do catálogo.</p>' +
+    '<p class="sub">Escolha um gênero para ver os filmes e séries do catálogo, com capa e sinopse.</p>' +
     '<div class="genre-grid mt">' + cards + "</div>" +
-    (!state.movies.length && state.moviesLoaded ? '<div class="mt2">' + emptyCatalog() + "</div>" : "") +
     "</div>" + footerHtml();
 }
+function genreIdByName(name){
+  var n = normTitle(name);
+  for(var id in TMDB_GENRES) if(normTitle(TMDB_GENRES[id]) === n) return id;
+  return null;
+}
+function ensureCategoria(genre){
+  var key = genre.toLowerCase();
+  var cur = state.catCache[key];
+  if(cur && (cur.loading || cur.loaded)) return cur;
+  var gid = genreIdByName(genre);
+  if(!gid){ state.catCache[key] = { loaded: true, items: [] }; return state.catCache[key]; }
+  state.catCache[key] = { loading: true, items: [] };
+  Promise.all([
+    tmdbFetch("/discover/movie", { with_genres: gid, sort_by: "popularity.desc", region: "BR" })
+      .then(function(d){ return tmdbList(d, "movie"); }).catch(function(){ return null; }),
+    tmdbFetch("/discover/tv", { with_genres: gid, sort_by: "popularity.desc" })
+      .then(function(d){ return tmdbList(d, "tv"); }).catch(function(){ return null; })
+  ]).then(function(parts){
+    var items = [];
+    parts.forEach(function(part){ if(part) items = items.concat(part); });
+    items.sort(function(a, b){ return (b.popularity || 0) - (a.popularity || 0); });
+    state.catCache[key] = { loaded: true, items: items, error: parts[0] === null && parts[1] === null };
+    var r = currentRoute();
+    if(r.parts[0] === "categoria" && (r.parts[1] || "").toLowerCase() === key) route();
+  });
+  return state.catCache[key];
+}
 function viewCategoria(genre){
-  var items = state.movies.filter(function(m){
+  var adminItems = state.movies.filter(function(m){
     return genresOf(m).some(function(g){ return g.toLowerCase() === genre.toLowerCase(); });
   });
+  var cache = ensureCategoria(genre);
+  var tmdbItems = tmdbFresh(cache.items || []);
+  var items = adminItems.concat(tmdbItems);
+  var inner;
+  if(items.length) inner = '<div class="grid">' + items.map(posterCard).join("") + "</div>" +
+    (cache.loading ? '<p class="load-note">Carregando mais títulos…</p>' : "");
+  else if(cache.loading) inner = '<div class="grid">' +
+    [1,2,3,4,5,6].map(function(){ return '<div class="skel" style="aspect-ratio:2/3"></div>'; }).join("") + "</div>";
+  else inner = '<div class="empty"><div class="ic">' + I.film + "</div><h2>Nada nesta categoria agora</h2>" +
+    "<p>" + (cache.error
+      ? "Não consegui carregar os títulos desta categoria agora. Confira sua internet e tente de novo."
+      : "Nenhum título nesta categoria ainda.") + "</p>" +
+    '<div class="hero-btns"><a class="btn btn-brand" href="#/categorias">' + I.grid + "Ver categorias</a></div></div>";
   return '<div class="wrap page"><a class="link-btn" href="#/categorias">‹ Todas as categorias</a>' +
     '<h1 class="pg" style="margin-top:.4rem">' + esc(genre) + "</h1>" +
-    '<p class="sub">' + (items.length ? items.length + (items.length === 1 ? " título" : " títulos") + " nesta categoria." : "Nenhum título nesta categoria ainda.") + "</p>" +
-    (items.length ? '<div class="grid mt">' + items.map(posterCard).join("") + "</div>"
-                  : '<div class="mt">' + emptyCatalog() + "</div>") +
-    "</div>" + footerHtml();
+    '<p class="sub">' + (items.length ? items.length + (items.length === 1 ? " título" : " títulos") + " nesta categoria." : "Filmes e séries de " + esc(genre.toLowerCase()) + ".") + "</p>" +
+    '<div class="mt">' + inner + "</div></div>" + footerHtml();
 }
 function searchResults(q){
   q = (q || "").trim().toLowerCase();
@@ -936,19 +1143,49 @@ function searchResults(q){
       .toLowerCase().indexOf(q) > -1;
   });
 }
+function ensureTmdbSearch(q){
+  var key = (q || "").trim().toLowerCase();
+  if(key.length < 2) return null;
+  var cur = state.searchCache[key];
+  if(cur && (cur.loading || cur.loaded)) return cur;
+  state.searchCache[key] = { loading: true, items: [] };
+  tmdbFetch("/search/multi", { query: q.trim() }).then(function(data){
+    state.searchCache[key] = { loaded: true, items: tmdbList(data) };
+  }).catch(function(){
+    state.searchCache[key] = { loaded: true, items: [], error: true };
+  }).then(function(){
+    var out = $("#searchOut"), big = $("#bigSearch");
+    if(out && big && big.value.trim().toLowerCase() === key) out.innerHTML = searchOutHtml(big.value);
+  });
+  return state.searchCache[key];
+}
 function viewBusca(q){
+  if(q) ensureTmdbSearch(q);
   return '<div class="wrap page"><h1 class="pg">Buscar</h1>' +
     '<div class="search-big">' + I.search +
     '<input id="bigSearch" type="search" placeholder="Filme, série, gênero…" value="' + esc(q || "") + '" aria-label="Buscar no catálogo"></div>' +
     '<div id="searchOut" class="mt">' + searchOutHtml(q) + "</div></div>" + footerHtml();
 }
 function searchOutHtml(q){
-  var items = searchResults(q);
-  if(!state.movies.length) return emptyCatalog();
-  if(!items.length) return '<div class="empty"><div class="ic">' + I.search + "</div><h2>Nada encontrado</h2>" +
-    "<p>Não achamos nenhum título para “" + esc(q) + "”. Tente outro nome ou gênero.</p></div>";
-  return '<p class="sub" style="margin-bottom:1.1rem">' + items.length + (items.length === 1 ? " resultado" : " resultados") +
-    (q ? ' para “' + esc(q) + '”' : " no catálogo") + '</p><div class="grid">' + items.map(posterCard).join("") + "</div>";
+  q = (q || "").trim();
+  if(q.length < 2){
+    var sugest = tmdbFresh(state.tmdb.trendingMovie).slice(0, 12);
+    if(sugest.length) return '<p class="sub" style="margin-bottom:1.1rem">Em alta agora — ou digite o nome do filme ou série.</p>' +
+      '<div class="grid">' + sugest.map(posterCard).join("") + "</div>";
+    return '<p class="sub">Digite o nome do filme ou série para buscar.</p>';
+  }
+  var cache = ensureTmdbSearch(q) || { items: [] };
+  var adminItems = searchResults(q);
+  var items = adminItems.concat(tmdbFresh(cache.items || []));
+  if(items.length) return '<p class="sub" style="margin-bottom:1.1rem">' + items.length +
+      (items.length === 1 ? " resultado" : " resultados") + ' para “' + esc(q) + '”' +
+      (cache.loading ? " · buscando mais…" : "") + '</p><div class="grid">' + items.map(posterCard).join("") + "</div>";
+  if(cache.loading) return '<div class="grid">' +
+    [1,2,3,4,5,6].map(function(){ return '<div class="skel" style="aspect-ratio:2/3"></div>'; }).join("") + "</div>";
+  return '<div class="empty"><div class="ic">' + I.search + "</div><h2>Nada encontrado</h2>" +
+    "<p>" + (cache.error
+      ? "Não consegui buscar agora. Confira sua internet e tente de novo."
+      : "Não achamos nenhum título para “" + esc(q) + "”. Tente outro nome.") + "</p></div>";
 }
 function loginPrompt(title, text){
   return '<div class="empty"><div class="ic">' + I.user + "</div><h2>" + esc(title) + "</h2><p>" + esc(text) + "</p>" +
@@ -968,7 +1205,7 @@ function viewLista(){
   return '<div class="wrap page"><h1 class="pg">Minha lista</h1><p class="sub">Seus filmes e séries favoritos, salvos na sua conta.</p><div class="mt">' + inner + "</div></div>" + footerHtml();
 }
 function viewHistorico(){
-  var items = historyList.map(function(h){ return movieById(h.id); }).filter(Boolean);
+  var items = historyList.map(function(h){ return findKnownItem(h.id); }).filter(Boolean);
   var inner = items.length
     ? '<div class="grid">' + items.map(posterCard).join("") + "</div>" +
       '<div class="mt"><button class="btn btn-ghost btn-sm" data-action="clear-history">' + I.trash + "Limpar histórico</button></div>"
@@ -988,21 +1225,61 @@ function viewCanais(){
   return '<div class="wrap page"><h1 class="pg">TVs</h1><p class="sub">Canais ao vivo do ' +
     esc(settings.siteName || "PobreCine") + '.</p><div class="mt">' + inner + "</div></div>" + footerHtml();
 }
+function ensureTipo(tipo){
+  var cur = state.tipoCache[tipo];
+  if(cur && (cur.loading || cur.loaded)) return cur;
+  state.tipoCache[tipo] = { loading: true, items: [] };
+  var jobs;
+  if(tipo === "serie"){
+    jobs = [tmdbFetch("/discover/tv", { sort_by: "popularity.desc" })
+      .then(function(d){ return tmdbList(d, "tv"); })];
+  } else if(tipo === "anime"){
+    /* anime = animação (gênero 16) + idioma original japonês */
+    jobs = [
+      tmdbFetch("/discover/tv", { with_genres: 16, with_original_language: "ja", sort_by: "popularity.desc" })
+        .then(function(d){ return tmdbList(d, "tv"); }),
+      tmdbFetch("/discover/movie", { with_genres: 16, with_original_language: "ja", sort_by: "popularity.desc" })
+        .then(function(d){ return tmdbList(d, "movie"); })
+    ];
+  } else {
+    jobs = [
+      tmdbFetch("/discover/movie", { sort_by: "popularity.desc", region: "BR" })
+        .then(function(d){ return tmdbList(d, "movie"); }),
+      tmdbFetch("/movie/now_playing", { region: "BR", page: 2 })
+        .then(function(d){ return tmdbList(d, "movie"); })
+    ];
+  }
+  Promise.all(jobs.map(function(j){ return j.catch(function(){ return null; }); })).then(function(parts){
+    var seen = {}, items = [];
+    parts.forEach(function(part){
+      (part || []).forEach(function(m){ if(!seen[m.id]){ seen[m.id] = true; items.push(m); } });
+    });
+    if(tipo === "anime") items.sort(function(a, b){ return (b.popularity || 0) - (a.popularity || 0); });
+    state.tipoCache[tipo] = { loaded: true, items: items,
+      error: parts.every(function(part){ return part === null; }) };
+    var r = currentRoute();
+    var rota = { filme: "filmes", serie: "series", anime: "animes" }[tipo];
+    if(r.parts[0] === rota) route();
+  });
+  return state.tipoCache[tipo];
+}
 function viewTipo(tipo){
   var info = {
-    filme: ["Filmes", "Todos os filmes do catálogo."],
-    serie: ["Séries", "Todas as séries do catálogo."],
-    anime: ["Animes", "Todos os animes do catálogo."]
+    filme: ["Filmes", "Filmes em alta, lançamentos e populares, com capa e sinopse."],
+    serie: ["Séries", "Séries populares e em alta, com capa e sinopse."],
+    anime: ["Animes", "Animes populares, com capa e sinopse."]
   }[tipo] || ["Filmes", ""];
-  var items = state.movies.filter(function(m){ return typeOf(m) === tipo; });
+  var adminItems = state.movies.filter(function(m){ return typeOf(m) === tipo; });
+  var cache = ensureTipo(tipo);
+  var items = adminItems.concat(tmdbFresh(cache.items || []));
   var inner;
-  if(!state.moviesLoaded) inner = '<div class="grid">' +
+  if(items.length) inner = '<div class="grid">' + items.map(posterCard).join("") + "</div>" +
+    (cache.loading ? '<p class="load-note">Carregando mais títulos…</p>' : "");
+  else if(cache.loading || !state.moviesLoaded) inner = '<div class="grid">' +
     [1,2,3,4,5,6].map(function(){ return '<div class="skel" style="aspect-ratio:2/3"></div>'; }).join("") + "</div>";
-  else if(items.length) inner = '<div class="grid">' + items.map(posterCard).join("") + "</div>";
-  else inner = '<div class="empty"><div class="ic">' + I.film + "</div><h2>Nenhum título aqui ainda</h2>" +
-    "<p>Os " + esc(info[0].toLowerCase()) + " vão aparecer nesta tela assim que o admin adicionar no painel.</p>" +
-    '<div class="hero-btns"><a class="btn btn-brand" href="#/">' + I.home + "Voltar ao início</a>" +
-    '<a class="btn btn-ghost" href="#/categorias">' + I.grid + "Ver categorias</a></div></div>" + connNoteHtml();
+  else inner = '<div class="empty"><div class="ic">' + I.film + "</div><h2>Não consegui carregar agora</h2>" +
+    "<p>Confira sua internet e recarregue a página para ver os " + esc(info[0].toLowerCase()) + " com capa e sinopse.</p>" +
+    '<div class="hero-btns"><a class="btn btn-brand" href="#/">' + I.home + "Voltar ao início</a></div></div>" + connNoteHtml();
   return '<div class="wrap page"><h1 class="pg">' + esc(info[0]) + '</h1><p class="sub">' + esc(info[1]) +
     (items.length ? " " + items.length + (items.length === 1 ? " título." : " títulos.") : "") +
     '</p><div class="mt">' + inner + "</div></div>" + footerHtml();
@@ -1043,9 +1320,10 @@ function viewPrivacidade(){
 }
 function viewRecomendar(){
   var inner;
-  if(!state.movies.length) inner = emptyCatalog();
+  var pool = state.movies.concat(tmdbFresh(state.tmdb.trendingMovie), tmdbFresh(state.tmdb.trendingTv));
+  if(!pool.length) inner = emptyCatalog();
   else {
-    var m = movieById(state.recommendId) || state.movies[Math.floor(Math.random() * state.movies.length)];
+    var m = findKnownItem(state.recommendId) || pool[Math.floor(Math.random() * pool.length)];
     state.recommendId = m.id;
     inner = '<div class="panel" style="display:grid;gap:1.6rem" id="recCard">' +
       '<div style="display:flex;gap:1.4rem;flex-wrap:wrap;align-items:flex-start">' +
@@ -1074,23 +1352,55 @@ function playerFor(url, title){
 }
 function viewTitulo(id, play){
   var m = movieById(id);
+  var similar = null;
+  if(!m && /^tmdb-(movie|tv)-\d+$/.test(id)){
+    var det = state.tmdbDetails[id];
+    if(!det || det.loading){
+      fetchTmdbDetail(id);
+      var known = findKnownItem(id);
+      return '<div class="wrap page">' +
+        (known ? '<h1 class="pg">' + esc(known.title) + '</h1><p class="sub">Carregando sinopse e trailer…</p>'
+               : '<h1 class="pg">Carregando título…</h1>') +
+        '<div class="grid mt">' + [1,2,3].map(function(){ return '<div class="skel" style="aspect-ratio:2/3"></div>'; }).join("") +
+        "</div></div>" + footerHtml();
+    }
+    if(det.error || !det.item){
+      return '<div class="wrap page"><div class="empty"><div class="ic">' + I.film + "</div><h2>Não consegui carregar este título</h2>" +
+        "<p>Pode ser a conexão. Confira sua internet e tente abrir de novo.</p>" +
+        '<div class="hero-btns"><a class="btn btn-brand" href="#/">Voltar ao início</a></div></div></div>' + footerHtml();
+    }
+    m = det.item; similar = det.similar || [];
+    /* se o admin cadastrou o mesmo título, o link dele vale aqui também */
+    var match = supabaseMatch(m);
+    if(match){
+      m = Object.assign({}, m, {
+        watch_url: match.watch_url || "", is_featured: match.is_featured,
+        trailer_url: m.trailer_url || match.trailer_url || "", _adminId: match.id
+      });
+    }
+  }
   if(!m){
     return '<div class="wrap page"><div class="empty"><div class="ic">' + I.film + "</div><h2>Título não encontrado</h2>" +
       "<p>Esse filme ou série não está no catálogo, ou foi removido pelo admin.</p>" +
       '<div class="hero-btns"><a class="btn btn-brand" href="#/">Voltar ao início</a></div></div></div>' + footerHtml();
   }
   recordHistory(m.id);
-  var fav = !!state.favorites[m.id];
+  var favId = m._adminId || m.id;
+  var fav = !!state.favorites[favId];
   var watch = m.watch_url || "", trailer = m.trailer_url || "";
   var player = "";
   if(play && watch) player = playerFor(watch, m.title);
   if(play && !player && trailer) player = playerFor(trailer, "Trailer de " + m.title);
-  var related = state.movies.filter(function(x){
-    return x.id !== m.id && genresOf(x).some(function(g){ return genresOf(m).indexOf(g) > -1; });
-  }).slice(0, 12);
-  if(related.length < 4) related = related.concat(state.movies.filter(function(x){
-    return x.id !== m.id && related.indexOf(x) === -1;
-  })).slice(0, 12);
+  var related;
+  if(similar && similar.length) related = tmdbFresh(similar);
+  else {
+    related = state.movies.filter(function(x){
+      return x.id !== m.id && genresOf(x).some(function(g){ return genresOf(m).indexOf(g) > -1; });
+    }).slice(0, 12);
+    if(related.length < 4) related = related.concat(tmdbFresh(state.tmdb.trendingMovie).filter(function(x){
+      return x.id !== m.id && related.indexOf(x) === -1;
+    })).slice(0, 12);
+  }
 
   var watchBtn = watch
     ? (playerFor(watch, m.title)
@@ -1100,13 +1410,21 @@ function viewTitulo(id, play){
         ? '<a class="btn btn-brand" href="#/titulo/' + esc(m.id) + '?play=1">' + I.play + "Assistir ao trailer</a>"
         : '<button class="btn btn-brand" data-action="no-link">' + I.play + "Assistir</button>");
   var trailerBtn = trailer && watch
-    ? (youtubeId(trailer)
-        ? '<button class="btn btn-ghost" data-action="show-trailer" data-id="' + esc(m.id) + '">' + I.film + "Trailer</button>"
-        : '<a class="btn btn-ghost" href="' + esc(trailer) + '" target="_blank" rel="noopener">' + I.film + "Trailer</a>")
+    ? '<button class="btn btn-ghost" data-action="show-trailer" data-id="' + esc(m.id) + '" data-trailer="' + esc(trailer) + '">' + I.film + "Trailer</button>"
+    : "";
+  var favBtn = (m.source === "tmdb" && !m._adminId) ? ""
+    : '<button class="btn btn-ghost" data-action="fav" data-id="' + esc(favId) + '" aria-pressed="' + fav + '">' +
+        I.heart + (fav ? "Na minha lista" : "Minha lista") + "</button>";
+  var soonNote = !watch
+    ? '<p style="color:var(--muted);margin-top:1rem;font-size:.94rem;line-height:1.6">' +
+      (trailer
+        ? "Por enquanto dá para assistir ao trailer aqui. O link para assistir ao título completo entra em breve."
+        : "Este título ainda não tem link para assistir no " + esc(settings.siteName || "PobreCine") + ". Em breve.") + "</p>"
     : "";
 
   return '<section class="detail-hero detail">' +
-    '<div class="detail-bg">' + (m.poster_url ? '<img src="' + esc(m.poster_url) + '" alt="">' : '<div class="hero-art"></div>') +
+    '<div class="detail-bg">' + ((m.backdrop_url || m.poster_url)
+      ? '<img src="' + esc(m.backdrop_url || m.poster_url) + '" alt="">' : '<div class="hero-art"></div>') +
     '</div><div class="hero-scrim"></div><div class="hero-fade"></div>' +
     '<div class="wrap detail-grid">' +
       '<div class="detail-poster">' + (m.poster_url
@@ -1117,11 +1435,8 @@ function viewTitulo(id, play){
         '<h1 style="margin-top:.8rem">' + esc(m.title) + "</h1>" +
         '<div class="meta-line" style="margin-top:.8rem">' + metaBits(m) + "</div>" +
         (m.synopsis ? '<p class="syn">' + esc(m.synopsis) + "</p>" : "") +
-        '<div class="hero-btns">' + watchBtn + trailerBtn +
-          '<button class="btn btn-ghost" data-action="fav" data-id="' + esc(m.id) + '" aria-pressed="' + fav + '">' +
-            I.heart + (fav ? "Na minha lista" : "Minha lista") + "</button>" +
-        "</div>" +
-        (!watch && !trailer ? '<p style="color:var(--muted);margin-top:1rem;font-size:.92rem">O link para assistir ainda não foi adicionado pelo admin.</p>' : "") +
+        '<div class="hero-btns">' + watchBtn + trailerBtn + favBtn + "</div>" +
+        soonNote +
       "</div></div></section>" +
     '<div class="wrap">' +
       '<div id="playerSlot">' + (player ? player : "") + "</div>" +
@@ -1252,6 +1567,17 @@ function viewPerfil(){
     "</div>" + footerHtml();
 }
 
+function tmdbResultsHtml(){
+  var list = state.adminTmdbResults || [];
+  if(!list.length) return "";
+  return '<div class="tmdb-results">' + list.map(function(m, i){
+    return '<button type="button" class="tmdb-result" data-action="tmdb-pick" data-i="' + i + '">' +
+      (m.poster_url ? '<img src="' + esc(m.poster_url) + '" alt="">' : '<span class="noimg">' + I.film + "</span>") +
+      "<span style=\"min-width:0\"><b>" + esc(m.title) + "</b><span>" +
+      [typeLabel(m), m.year, ratingTxt(m) ? "Nota " + ratingTxt(m) : "", m.genre].filter(Boolean).map(esc).join(" · ") +
+      '</span></span><span class="use">Usar este</span></button>';
+  }).join("") + "</div>";
+}
 function viewAdmin(){
   if(!state.user){
     return '<div class="wrap page"><h1 class="pg">Painel admin</h1><div class="mt">' +
@@ -1283,7 +1609,7 @@ function viewAdmin(){
 
   return '<div class="wrap page">' +
     '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:1rem"><h1 class="pg">Painel admin</h1>' + statusBadge() + "</div>" +
-    '<p class="sub">Configure o site todo por aqui: catálogo, destaques e informações de contato. Tudo salvo no seu Supabase.</p>' +
+    '<p class="sub">A página inicial já mostra filmes e séries sozinha pelo TMDB. Aqui você destaca títulos, coloca o link para assistir e configura o site — tudo salvo no seu Supabase.</p>' +
 
     '<div class="stats mt">' +
       '<div class="stat"><div class="n">' + state.movies.length + '</div><div class="l">Filmes e séries</div></div>' +
@@ -1299,6 +1625,11 @@ function viewAdmin(){
 
     '<section class="admin-sec" id="movieFormSec"><h2>' + I.film + (editing ? "Editar título" : "Adicionar filme ou série") + "</h2>" +
     '<div class="panel"><div id="movieMsg"></div>' +
+    '<div class="tmdb-box"><h3>Buscar no TMDB e preencher sozinho</h3>' +
+    "<p>Digite o nome do filme ou série, escolha na lista e a capa, sinopse, ano, nota e gênero entram no formulário automaticamente. Aí é só colar o link para assistir e salvar.</p>" +
+    '<div class="tmdb-search"><input class="input" id="tmdb-q" type="search" placeholder="Nome do filme ou série…" aria-label="Buscar título no TMDB">' +
+    '<button type="button" class="btn btn-brand" data-action="tmdb-search">' + I.search + "Buscar</button></div>" +
+    '<div id="tmdbResults">' + tmdbResultsHtml() + "</div></div>" +
     '<form id="movieForm" class="form-grid two">' +
       '<div class="field"><label for="mf-title">Título *</label><input class="input" id="mf-title" name="title" required value="' + v("title") + '" placeholder="Nome do filme ou série"></div>' +
       '<div class="field"><label for="mf-type">Tipo (aba do site)</label><select class="input" id="mf-type" name="type">' +
@@ -1568,15 +1899,17 @@ document.addEventListener("click", function(e){
   else if(action === "hero-dot"){ state.heroIdx = parseInt(el.getAttribute("data-i"), 10) || 0; route(); }
   else if(action === "clear-history"){ historyList = []; saveJSON("pobrecine-history", []); route(); toast("Histórico limpo."); }
   else if(action === "recommend-again"){
-    var others = state.movies.filter(function(m){ return m.id !== state.recommendId; });
+    var pool2 = state.movies.concat(tmdbFresh(state.tmdb.trendingMovie), tmdbFresh(state.tmdb.trendingTv));
+    var others = pool2.filter(function(m){ return m.id !== state.recommendId; });
     if(others.length) state.recommendId = others[Math.floor(Math.random() * others.length)].id;
     route();
   }
-  else if(action === "no-link"){ toast("O admin ainda não adicionou o link para assistir a este título."); }
+  else if(action === "no-link"){ toast("Este título ainda não tem link para assistir. Em breve."); }
   else if(action === "watch-external"){ recordHistory(id); }
   else if(action === "show-trailer"){
-    var m = movieById(id);
-    if(m){ $("#playerSlot").innerHTML = playerFor(m.trailer_url, "Trailer de " + m.title);
+    var m = movieById(id) || findKnownItem(id);
+    var tUrl = el.getAttribute("data-trailer") || (m && m.trailer_url) || "";
+    if(tUrl){ $("#playerSlot").innerHTML = playerFor(tUrl, "Trailer" + (m ? " de " + m.title : ""));
       $("#playerSlot").scrollIntoView({ behavior: "smooth", block: "center" }); }
   }
   else if(action === "auth-tab"){ go(el.getAttribute("data-modo") === "criar" ? "#/entrar?modo=criar" : "#/entrar"); }
@@ -1612,6 +1945,51 @@ document.addEventListener("click", function(e){
   else if(action === "test-supabase"){
     state.status = { auth: null, db: null }; route();
     checkStatus().then(function(){ route(); toast(state.status.auth && state.status.db ? "Supabase conectado e funcionando." : "O Supabase não respondeu agora."); });
+  }
+  else if(action === "tmdb-search"){
+    var q = (($("#tmdb-q") || {}).value || "").trim();
+    var box = $("#tmdbResults");
+    if(q.length < 2){ if(box) box.innerHTML = '<p class="load-note">Digite o nome do filme ou série para buscar.</p>'; return; }
+    el.disabled = true;
+    if(box) box.innerHTML = '<p class="load-note">Buscando no TMDB…</p>';
+    tmdbFetch("/search/multi", { query: q }).then(function(data){
+      state.adminTmdbResults = tmdbList(data).slice(0, 10);
+      el.disabled = false;
+      var b2 = $("#tmdbResults");
+      if(b2) b2.innerHTML = state.adminTmdbResults.length ? tmdbResultsHtml()
+        : '<p class="load-note">Nada encontrado para “' + esc(q) + '”. Tente outro nome.</p>';
+    }).catch(function(){
+      el.disabled = false;
+      var b3 = $("#tmdbResults");
+      if(b3) b3.innerHTML = '<p class="load-note">Não consegui falar com o TMDB agora. Confira sua internet e tente de novo.</p>';
+    });
+  }
+  else if(action === "tmdb-pick"){
+    var picked = (state.adminTmdbResults || [])[parseInt(el.getAttribute("data-i"), 10)];
+    if(!picked) return;
+    var setVal = function(sel, val){ var f = $(sel); if(f) f.value = val == null ? "" : val; };
+    setVal("#mf-title", picked.title);
+    setVal("#mf-type", typeOf(picked));
+    setVal("#mf-syn", picked.synopsis);
+    setVal("#mf-poster", picked.poster_url);
+    setVal("#mf-year", picked.year || "");
+    setVal("#mf-genre", picked.genre);
+    setVal("#mf-rating", picked.rating == null ? "" : picked.rating);
+    var prev = $("#posterPreview");
+    if(prev) prev.innerHTML = picked.poster_url ? '<img src="' + esc(picked.poster_url) + '" alt="">' : "Sem imagem";
+    toast("Preenchido pelo TMDB: " + picked.title + ". Confira, cole o link para assistir e salve.");
+    var form = $("#movieForm");
+    if(form) form.scrollIntoView({ behavior: "smooth", block: "start" });
+    /* completa com trailer e duração vindos dos detalhes */
+    tmdbFetch("/" + picked.media_type + "/" + picked.tmdb_id, { append_to_response: "videos" }).then(function(data){
+      var full = tmdbNormalize(data, picked.media_type);
+      if(!full) return;
+      if(full.synopsis) setVal("#mf-syn", full.synopsis);
+      if(full.genre) setVal("#mf-genre", full.genre);
+      if(full.duration) setVal("#mf-duration", full.duration);
+      var trailer = tmdbTrailerFrom(data.videos);
+      if(trailer) setVal("#mf-trailer", trailer);
+    }).catch(function(){});
   }
   else if(action === "edit-movie"){
     state.editingId = id; route();
@@ -1760,11 +2138,25 @@ function bindForms(){
 
   var big = $("#bigSearch");
   if(big){
+    var searchTimer = null;
     big.addEventListener("input", function(){
-      $("#searchOut").innerHTML = searchOutHtml(big.value);
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function(){
+        var out = $("#searchOut");
+        if(out) out.innerHTML = searchOutHtml(big.value);
+      }, 350);
     });
     if(window.innerWidth > 768) big.focus();
   }
+
+  var tmdbQ = $("#tmdb-q");
+  if(tmdbQ) tmdbQ.addEventListener("keydown", function(e){
+    if(e.key === "Enter"){
+      e.preventDefault();
+      var btn = document.querySelector('[data-action="tmdb-search"]');
+      if(btn) btn.click();
+    }
+  });
 }
 
 /* ================= header / menu ================= */
@@ -1814,7 +2206,7 @@ document.addEventListener("input", function(e){
     setTimeout(function(){ var s = $("#splash"); if(s) s.remove(); }, 600);
   };
   setTimeout(hideSplash, 900);
-  Promise.all([fetchMovies(), restoreSession(), checkStatus()]).then(function(){
+  Promise.all([fetchMovies(), fetchTmdbHome(), restoreSession(), checkStatus()]).then(function(){
     renderChrome(); if(!formDirty) route(); hideSplash();
   }).catch(function(){ hideSplash(); if(!formDirty) route(); });
 })();
